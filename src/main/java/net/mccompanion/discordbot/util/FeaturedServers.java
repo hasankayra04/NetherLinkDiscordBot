@@ -27,9 +27,11 @@ package net.mccompanion.discordbot.util;
 
 public record FeaturedServers(
         String name,
+        String slug,
         String description,
         String address,
         Integer port,
         String iconUrl,
+        String bannerUrl,
         String websiteUrl
 ) {}

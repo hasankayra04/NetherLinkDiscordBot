@@ -25,36 +25,38 @@
 
 package net.mccompanion.discordbot.listeners;
 
-import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.EmbedType;
+import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.mccompanion.discordbot.MCCBot;
-import net.mccompanion.discordbot.util.BotColors;
 import net.mccompanion.discordbot.util.FeaturedServers;
+import net.mccompanion.discordbot.util.PropertiesManager;
 import org.jetbrains.annotations.NotNull;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import pw.chew.chewbotcca.util.RestClient;
 
-import java.time.OffsetDateTime;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 public class StartListener extends ListenerAdapter {
     public static final String FEATURED_SERVERS_URL =
             "https://api.mccompanion.net/api/featured-servers";
-    public static final String CHANNEL_ID = "1484678070030827560";
+    public static final String STATUS_URL = "https://api.mccompanion.net/api/servers/status";
+    public static final String SERVER_PAGE_URL = "https://mccompanion.net/servers/";
 
     private static final AtomicBoolean SCHEDULE_STARTED = new AtomicBoolean(false);
 
-    private List<FeaturedServers> servers = new ArrayList<>();
-    private volatile String cachedMessageId = null;
-    private final AtomicInteger currentServer = new AtomicInteger(0);
+    private volatile List<FeaturedServers> servers = new ArrayList<>();
 
     @Override
     public void onReady(@NotNull ReadyEvent event) {
@@ -62,7 +64,7 @@ public class StartListener extends ListenerAdapter {
             return;
         }
 
-        var channel = event.getJDA().getTextChannelById(CHANNEL_ID);
+        TextChannel channel = event.getJDA().getTextChannelById(PropertiesManager.getServerOfTheDayChannel());
         if (channel == null) {
             System.err.println("Channel not found!");
             return;
@@ -74,75 +76,70 @@ public class StartListener extends ListenerAdapter {
             return;
         }
 
-        try {
-            List<FeaturedServers> fetched = fetchFeaturedServers();
-            if (fetched.isEmpty()) {
-                System.err.println("No servers found in json");
-                return;
-            }
-            this.servers = fetched;
-        } catch (Exception e) {
-            e.printStackTrace();
-            return;
-        }
+        executor.scheduleAtFixedRate(() -> post(channel), 0, 5, TimeUnit.MINUTES);
+    }
 
+    private void post(TextChannel channel) {
         try {
-            List<Message> history = channel.getHistory().retrievePast(50).complete();
-            Message botMsg = history.stream()
-                    .filter(m -> m.getAuthor().isBot() && m.getEmbeds().size() > 0)
-                    .findFirst()
-                    .orElse(null);
-            if (botMsg != null) {
-                cachedMessageId = botMsg.getId();
-            }
-        } catch (Exception ignored) {
-        }
-
-        executor.scheduleAtFixedRate(() -> {
             try {
-                List<FeaturedServers> local = this.servers;
-                if (local == null || local.isEmpty()) return;
-
-                int idx = Math.floorMod(currentServer.getAndIncrement(), local.size());
-                FeaturedServers s = local.get(idx);
-
-                var eb = new EmbedBuilder()
-                        .setTitle("🌟 Server of the Day: " + s.name(), s.websiteUrl())
-                        .setDescription(String.format(
-                                """
-                                        **%s**  
-                                        %s
-                                        
-                                        🌐 **[Website](%s)**  
-                                        """,
-                                s.name(),
-                                s.description(),
-                                s.websiteUrl() != null ? s.websiteUrl() : " "
-                        ))
-                        .addField("IP / Port", String.format("```%s:%s```", s.address(), s.port()), false)
-                        .setColor(BotColors.SUCCESS.getColor())
-                        .setTimestamp(OffsetDateTime.now())
-                        .setFooter("Featured daily • NetherDev", null);
-
-                if (s.iconUrl() != null && !s.iconUrl().isBlank()) {
-                    eb.setThumbnail(s.iconUrl());
-                }
-
-                if (cachedMessageId != null) {
-                    channel.retrieveMessageById(cachedMessageId).queue(
-                            msg -> msg.editMessageEmbeds(eb.build()).queue(null, Throwable::printStackTrace),
-                            failure -> {
-                                failure.printStackTrace();
-                                channel.sendMessageEmbeds(eb.build()).queue(msg -> cachedMessageId = msg.getId(), Throwable::printStackTrace);
-                            }
-                    );
-                } else {
-                    channel.sendMessageEmbeds(eb.build()).queue(msg -> cachedMessageId = msg.getId(), Throwable::printStackTrace);
+                List<FeaturedServers> fetched = fetchFeaturedServers();
+                if (!fetched.isEmpty()) {
+                    this.servers = fetched;
                 }
             } catch (Exception e) {
                 e.printStackTrace();
             }
-        }, 0, 24, TimeUnit.HOURS);
+
+            List<FeaturedServers> local = this.servers;
+            if (local.isEmpty()) return;
+
+            long day = LocalDate.now(ZoneOffset.UTC).toEpochDay();
+            FeaturedServers s = local.get((int) Math.floorMod(day, (long) local.size()));
+            String url = SERVER_PAGE_URL + s.slug();
+            String content = "🌟 **Server of the Day**\n" + status(s) + "\n" + url;
+
+            List<Message> previous = channel.getHistory().retrievePast(50).complete().stream()
+                    .filter(m -> m.getAuthor().getIdLong() == channel.getJDA().getSelfUser().getIdLong())
+                    .toList();
+
+            if (previous.isEmpty()) {
+                channel.sendMessage(content).setEmbeds().queue(null, Throwable::printStackTrace);
+                return;
+            }
+
+            Message current = previous.get(0);
+            previous.stream().skip(1).forEach(m -> m.delete().queue(null, Throwable::printStackTrace));
+
+            if (current.getContentRaw().equals(content) && !hasBotEmbed(current)) {
+                return;
+            }
+
+            current.editMessage(content).setEmbeds().queue(null, Throwable::printStackTrace);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    private static boolean hasBotEmbed(Message message) {
+        return message.getEmbeds().stream().anyMatch(e -> e.getType() == EmbedType.RICH);
+    }
+
+    private static String status(FeaturedServers s) {
+        String address = s.address() + (s.port() != null && s.port() != 19132 ? ":" + s.port() : "");
+        try {
+            String query = "?host=" + URLEncoder.encode(s.address(), StandardCharsets.UTF_8)
+                    + (s.port() != null ? "&port=" + s.port() : "");
+            JSONObject body = RestClient.get(STATUS_URL + query).asJSONObject();
+            if (!body.optBoolean("online", false)) {
+                return "🔴 Offline · `" + address + "`";
+            }
+            String players = body.isNull("players") ? "" : " · **" + body.getInt("players")
+                    + (body.isNull("maxPlayers") ? "" : "/" + body.getInt("maxPlayers")) + "** players";
+            String version = body.isNull("version") ? "" : " · " + body.optString("version");
+            return "🟢 Online" + players + version + " · `" + address + "`";
+        } catch (Exception e) {
+            return "`" + address + "`";
+        }
     }
 
     @NotNull
@@ -151,12 +148,16 @@ public class StartListener extends ListenerAdapter {
         List<FeaturedServers> servers = new ArrayList<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject obj = arr.getJSONObject(i);
+            String slug = obj.optString("slug", "");
+            if (slug.isBlank()) continue;
             servers.add(new FeaturedServers(
                     obj.getString("name"),
-                    obj.getString("description"),
-                    obj.getString("address"),
-                    obj.getInt("port"),
+                    slug,
+                    obj.optString("description", ""),
+                    obj.optString("address", ""),
+                    obj.optInt("port", 19132),
                     obj.optString("iconUrl", null),
+                    obj.optString("bannerUrl", null),
                     obj.optString("websiteUrl", null)
             ));
         }
